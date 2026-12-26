@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alfred — LLM + busca web</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#c9d1d9;--green:#7ee787;--gray:#8b949e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px Consolas,Monaco,monospace;display:flex;flex-direction:column;height:100dvh}
+header,footer{background:var(--panel);border:solid var(--border);border-width:0 0 1px;padding:10px 16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+footer{border-width:1px 0 0;flex-wrap:nowrap}
+h1{margin:0 auto 0 0;font-size:13px;color:var(--green);font-weight:normal}
+select,button,input[type=text]{background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px 10px;font:inherit}
+input[type=text]{flex:1;min-width:0}
+#status,#diag{font-size:11px;color:var(--gray)}
+#diag{padding:0 16px;white-space:pre-wrap}
+#chat{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:12px}
+.msg{max-width:88%;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;align-self:flex-start}
+.user{align-self:flex-end}
+.msg b{color:var(--green)}.user b{color:#d2a8ff}
+.msg small{margin-left:8px;color:var(--gray)}
+</style>
+</head>
+<body>
+<header>
+  <h1>Alfred — LLM + busca web</h1>
+  <label><input type="checkbox" id="web" checked> Busca web</label>
+  <select id="model">
+    <option value="onnx-community/Llama-3.2-1B-Instruct-ONNX">Llama 3.2 1B</option>
+    <option value="onnx-community/Qwen2.5-1.5B-Instruct" selected>Qwen 2.5 1.5B</option>
+    <option value="onnx-community/Llama-3.2-3B-Instruct-ONNX">Llama 3.2 3B</option>
+    <option value="onnx-community/Phi-3.5-mini-instruct-onnx-web">Phi 3.5 mini</option>
+  </select>
+  <button id="diagBtn" title="Diagnóstico">🔍</button>
+  <button id="reload" title="Recarregar">↻</button>
+  <span id="status">iniciando...</span>
+</header>
+<div id="diag"></div>
+<div id="chat"></div>
+<footer>
+  <input id="input" type="text" autocomplete="off" placeholder="digite e pressione Enter">
+  <button id="send">Enviar</button>
+</footer>
+<script type="module">
+const LIB = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.0";
+const $ = id => document.getElementById(id);
+const chat = $("chat"), input = $("input"), sendBtn = $("send"), modelSel = $("model");
+let pipe = null, TextStreamer = null, history = [], current = null;
+let nome = null;
+try { nome = JSON.parse(localStorage.getItem("alfred_user"))?.nome ?? null; } catch {}
+
+const status = t => $("status").textContent = t;
+function busy(b) { sendBtn.disabled = modelSel.disabled = $("reload").disabled = b; }
+
+function addMsg(who, text, layer) {
+  const div = document.createElement("div");
+  div.className = "msg " + who;
+  const b = document.createElement("b");
+  b.textContent = who === "user" ? "Você: " : "Alfred: ";
+  const span = document.createElement("span");
+  span.textContent = text;
+  div.append(b, span);
+  if (layer) {
+    const s = document.createElement("small");
+    s.textContent = layer;
+    div.append(s);
+  }
+  chat.append(div);
+  chat.scrollTop = chat.scrollHeight;
+  return span;
+}
+
+function saudacao() {
+  const h = new Date().getHours();
+  return h >= 5 && h < 12 ? "Bom dia" : h >= 12 && h < 18 ? "Boa tarde" : "Boa noite";
+}
+
+// Regras só valem quando a mensagem INTEIRA é o comando
+function regras(texto) {
+  const t = texto.toLowerCase().replace(/[.,!?;:]+(?=\s|$)/g, "").replace(/\s+/g, " ")
+    .replace(/ alfred$/, "").trim();
+  const e = re => new RegExp("^(?:" + re + ")$").test(t);
+  if (e("oi|olá|ola|eai|hey|bom dia|boa tarde|boa noite"))
+    return `${saudacao()}${nome ? ", " + nome : ""}! Em que posso ajudar?`;
+  if (e("tchau|adeus|até mais|ate mais|flw|falou")) return "Até mais! Foi bom conversar com você.";
+  if (e("sair|exit|quit")) return "Até mais! Pode fechar a aba quando quiser.";
+  if (e("obrigado|obrigada|valeu|vlw")) return "De nada!";
+  if (e("que horas são|que horas sao|que horas|hora atual"))
+    return `Agora são ${new Date().toLocaleTimeString("pt-BR", {hour:"2-digit", minute:"2-digit"})}.`;
+  if (e("que dia é hoje|que dia e hoje|data de hoje|hoje é que dia"))
+    return `Hoje é ${new Date().toLocaleDateString("pt-BR", {dateStyle:"full"})}.`;
+  if (e("(qual é |qual )?(o )?meu nome"))
+    return nome ? `Você se chama ${nome}.` : "Ainda não sei seu nome. Diga 'meu nome é ...'";
+  const m = t.match(/^(?:meu nome é|meu nome e|me chamo|pode me chamar de) ([a-zà-ÿ'-]+)$/);
+  if (m) {
+    nome = m[1][0].toUpperCase() + m[1].slice(1);
+    try { localStorage.setItem("alfred_user", JSON.stringify({nome})); } catch {}
+    return `Prazer, ${nome}! Vou lembrar do seu nome.`;
+  }
+  if (e("qual é o seu nome|qual o seu nome|quem é você|quem e voce"))
+    return "Eu sou o Alfred: regras, LLM e busca na web.";
+  if (e("ajuda|help|comandos"))
+    return "Regras: saudações, hora, data, seu nome, piada, contas.\nLLM: perguntas, redação, código.\nBusca: Wikipedia.";
+  if (e("piada|(me )?conta uma piada"))
+    return "Por que o computador foi ao médico? Porque estava com vírus.";
+  if (/^[\d\s+\-*\/().,%]+$/.test(t) && /\d\s*[+\-*\/%]/.test(t)) {
+    try {
+      const r = Function(`"use strict";return (${t.replace(/,/g, ".").replace(/%/g, "/100")})`)();
+      if (Number.isFinite(r)) return `O resultado é ${r}.`;
+    } catch {}
+  }
+  return null;
+}
+
+const criativo = /^(escreva|faça|faca|crie|gere|traduza|resuma|reescreva|corrija|me ajud)|código|codigo|poema/i;
+
+async function getJSON(url) {
+  const r = await fetch(url, {signal: AbortSignal.timeout(5000)});
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}
+const wikiURL = q => "https://pt.wikipedia.org/w/api.php?action=query&list=search&format=json&origin=*&srlimit=3&srsearch=" + encodeURIComponent(q);
+
+async function buscar(q) {
+  try {
+    const termo = q.replace(/^(o que (é|e|são)|quem (é|foi)|onde fica)\s+/i, "").replace(/\?+$/, "");
+    const lista = (await getJSON(wikiURL(termo))).query.search;
+    return lista.map(r => `- ${r.title}: ${new DOMParser().parseFromString(r.snippet, "text/html").body.textContent}`).join("\n");
+  } catch (e) { console.warn("Wikipedia falhou:", e); return ""; }
+}
+
+async function carregar() {
+  busy(true);
+  status("carregando...");
+  try {
+    if (pipe) await pipe.dispose();
+    pipe = null; current = null; history = [];
+    const lib = await import(LIB);
+    TextStreamer = lib.TextStreamer;
+    lib.env.useBrowserCache = location.protocol !== "file:";
+    lib.env.allowLocalModels = false;
+    let gpu = false;
+    try { gpu = !!(await navigator.gpu?.requestAdapter()); } catch {}
+    pipe = await lib.pipeline("text-generation", modelSel.value, {
+      device: gpu ? "webgpu" : "wasm",
+      dtype: gpu ? "q4f16" : "q8",
+      progress_callback: p => {
+        if (p.status === "progress" && p.total) status(`baixando ${Math.round(p.loaded / p.total * 100)}%`);
+      },
+    });
+    current = modelSel.value;
+    status("pronto");
+  } catch (e) {
+    status("erro");
+    addMsg("bot", "Falha ao carregar o modelo: " + e.message, "erro");
+  }
+  busy(false);
+}
+
+async function enviar() {
+  const texto = input.value.trim();
+  if (!texto || sendBtn.disabled) return;
+  input.value = "";
+  addMsg("user", texto);
+  const r = regras(texto);
+  if (r) return addMsg("bot", r, "regras");
+  if (!pipe) return addMsg("bot", "O modelo não está carregado. Toque em ↻.", "erro");
+
+  busy(true);
+  const saida = addMsg("bot", "▊", "llm");
+  try {
+    const ctx = $("web").checked && !criativo.test(texto) ? await buscar(texto) : "";
+    if (ctx) saida.parentElement.querySelector("small").textContent = "llm + Wikipedia";
+    const system = "Você é Alfred, um assistente útil, direto e honesto. Responda em português do Brasil." +
+      (ctx ? "\nUse o contexto abaixo se for relevante e cite a Wikipedia. Contexto:\n" + ctx : "");
+    let resposta = "";
+    const streamer = new TextStreamer(pipe.tokenizer, {
+      skip_prompt: true,
+      skip_special_tokens: true,
+      callback_function: t => {
+        resposta += t;
+        saida.textContent = resposta;
+        chat.scrollTop = chat.scrollHeight;
+      },
+    });
+    await pipe(
+      [{role:"system", content:system}, ...history.slice(-6), {role:"user", content:texto}],
+      {max_new_tokens: 512, temperature: 0.7, top_p: 0.9, do_sample: true, streamer}
+    );
+    if (resposta) history.push({role:"user", content:texto}, {role:"assistant", content:resposta});
+    else saida.textContent = "(sem resposta)";
+  } catch (e) {
+    saida.textContent = "Erro no LLM: " + e.message;
+  }
+  busy(false);
+  input.focus();
+}
+
+sendBtn.onclick = enviar;
+input.onkeydown = e => { if (e.key === "Enter") enviar(); };
+modelSel.onchange = $("reload").onclick = carregar;
+$("diagBtn").onclick = async () => {
+  const d = $("diag");
+  if (d.textContent) return d.textContent = "";
+  d.textContent = "diagnosticando...";
+  let wiki = "ok";
+  try { await getJSON(wikiURL("teste")); } catch (e) { wiki = e.message; }
+  d.textContent = `Protocolo: ${location.protocol}\nWebGPU: ${navigator.gpu ? "presente" : "ausente"}\nWikipedia: ${wiki}\nModelo: ${current ?? "nenhum"}`;
+};
+
+addMsg("bot", `${saudacao()}${nome ? ", " + nome : ""}! Sou o Alfred. Carregando o modelo...`, "regras");
+carregar();
+</script>
+</body>
+</html>
